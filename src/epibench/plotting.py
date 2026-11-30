@@ -82,9 +82,8 @@ def plot_challenge(
 ) -> Path:
     """Build and save challenge plots including the challenge comparison models.
 
-    ``score_file`` must contain ≥ 1 submitted model and the baseline model (the baseline
-    does not count toward that limit). When plotting with a challenge, hub complete models are
-    loaded and scored using the same workflow as the command-line interface.
+    ``score_file`` must contain at least one non-baseline model. The baseline is
+    taken from the challenge bundle when available, otherwise from ``score_file``.
     """
     logger.info("Loading challenge library...")
     challenge_definition = load_library_challenge(challenge_name)
@@ -92,10 +91,9 @@ def plot_challenge(
 
     users_scores = validate_scores(score_file)
     baseline_model = challenge_definition["baseline_model"]
-    non_baseline_models = set(
-        users_scores.filter(pl.col("model") != baseline_model)["model"]
-    )
-    if not non_baseline_models:
+    is_baseline = pl.col("model") == baseline_model
+    submitted_scores = users_scores.filter(~is_baseline)
+    if submitted_scores.is_empty():
         raise ValueError(
             "Please supply scores for at least one non-baseline model. "
             f"Baseline model {baseline_model} does not count towards model total."
@@ -114,12 +112,14 @@ def plot_challenge(
     with scores_resource.open("rb") as scores_file:
         complete_models_scores = validate_scores(pl.read_parquet(scores_file))
 
-    users_scores = users_scores.with_columns(
+    submitted_scores = submitted_scores.with_columns(
         (pl.col("model") + "-USER-PROVIDED").alias("model")
     )
-    combined_scores = pl.concat(
-        [complete_models_scores, users_scores], how="vertical_relaxed"
-    )
+    score_frames = [complete_models_scores, submitted_scores]
+    if complete_models_scores.filter(is_baseline).is_empty():
+        score_frames.append(users_scores.filter(is_baseline))
+
+    combined_scores = pl.concat(score_frames, how="vertical_relaxed")
     combined_scores = validate_scores(combined_scores)
 
     logger.info("Building figures...")
