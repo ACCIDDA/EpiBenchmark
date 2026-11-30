@@ -15,9 +15,6 @@ from dateutil.parser import parse as parse_datetime
 from .dataframes import date_value, normalize_dates, read_csv, to_polars
 
 logger = logging.getLogger(__name__)
-hub_target_data_schema_module = importlib.import_module(
-    "hubdata.create_target_data_schema"
-)
 
 AS_OF_COLUMN = "as_of"
 
@@ -30,6 +27,16 @@ class CoverageExpectations:
     locations: list[object]
 
 
+@dataclass(frozen=True)
+class _GroundTruthSource:
+    frame: pl.DataFrame
+    date_column: str
+    location_column: str
+    observed_column: str
+    target_column_found: bool
+    coverage: CoverageExpectations
+
+
 @contextmanager
 def _suppress_missing_target_data_schema_warning(enabled: bool):
     """Suppress hubdata's missing target-data.json fallback warning.
@@ -40,6 +47,9 @@ def _suppress_missing_target_data_schema_warning(enabled: bool):
         yield
         return
 
+    hub_target_data_schema_module = importlib.import_module(
+        "hubdata.create_target_data_schema"
+    )
     original_warn = hub_target_data_schema_module.logger.warn
 
     def _filtered_warn(event=None, *args, **kwargs):
@@ -338,17 +348,16 @@ def _keep_output_columns(
     )
 
 
-def _prepare_ground_truth(
+def _prepare_ground_truth_source(
     gt: pl.DataFrame,
     *,
-    gt_file: str,
     target: str,
     observed_column: str | list[str],
     location_column: str | list[str],
     date_column: str | list[str],
-    cutoff_date: str,
     locations: list[str] | None,
-) -> tuple[pl.DataFrame, bool, CoverageExpectations]:
+) -> _GroundTruthSource:
+    """Normalize source data and determine coverage independently of the cutoff."""
     date_column, location_column, observed_column = _resolve_columns(
         gt, date_column, location_column, observed_column
     )
@@ -356,19 +365,30 @@ def _prepare_ground_truth(
     gt = normalize_dates(gt, [date_column], strict=False)
     coverage = _coverage_expectations(gt, date_column, location_column, locations)
     gt = _filter_locations(gt, location_column, locations)
-    gt = _filter_to_cutoff_target_end_date(gt, cutoff_date, date_column)
+    return _GroundTruthSource(
+        gt, date_column, location_column, observed_column, target_column_found, coverage
+    )
+
+
+def _ground_truth_at_cutoff(
+    source: _GroundTruthSource,
+    *,
+    gt_file: str,
+    target: str,
+    cutoff_date: str,
+) -> pl.DataFrame:
+    """Apply the vintage cutoff and resolve the observations for one task."""
+    gt = _filter_to_cutoff_target_end_date(source.frame, cutoff_date, source.date_column)
     gt = _resolve_duplicates(
         gt,
         vintage_date=cutoff_date,
         gt_file=gt_file,
-        date_column=date_column,
-        location_column=location_column,
-        observed_column=observed_column,
+        date_column=source.date_column,
+        location_column=source.location_column,
+        observed_column=source.observed_column,
     )
-    return (
-        _keep_output_columns(gt, date_column, location_column, observed_column, target),
-        target_column_found,
-        coverage,
+    return _keep_output_columns(
+        gt, source.date_column, source.location_column, source.observed_column, target
     )
 
 
@@ -383,15 +403,15 @@ def _checkout_gt_fetch(
     locations: list[str] | None = None,
 ) -> tuple[pl.DataFrame, bool, CoverageExpectations]:
     """Read historical ground truth at ``date`` without changing the hub checkout."""
-    date_obj = datetime.strptime(date, "%Y-%m-%d").replace(
+    cutoff_timestamp = datetime.strptime(date, "%Y-%m-%d").replace(
         hour=23, minute=59, second=59
-    )
+    ).timestamp()
     repo = pygit2.Repository(hub_path)
 
     commit = repo[repo.head.target]
     closest_commit = None
     while commit:
-        if commit.commit_time <= date_obj.timestamp():
+        if commit.commit_time <= cutoff_timestamp:
             closest_commit = commit
             break
         if not commit.parents:
@@ -423,53 +443,16 @@ def _checkout_gt_fetch(
         location_column if locations is not None else None,
         contents=contents,
     )
-    return _prepare_ground_truth(
+    source = _prepare_ground_truth_source(
         gt,
-        gt_file=gt_file,
         target=target,
         observed_column=observed_column,
         location_column=location_column,
         date_column=date_column,
-        cutoff_date=date,
         locations=locations,
     )
-
-
-def _asof_gt_fetch(
-    hub_path: Path,
-    gt_file: str,
-    target: str,
-    observed_column: str | list[str],
-    location_column: str | list[str],
-    date_column: str | list[str],
-    date_s: list[str] | str,
-    locations: list[str] | None = None,
-    source_data: pl.DataFrame | None = None,
-) -> tuple[pl.DataFrame, bool, CoverageExpectations]:
-    """Fetch configured ground truth and select the newest as-of revision per key."""
-    cutoff_date = max(date_s) if isinstance(date_s, list) else date_s
-    gt = source_data
-    if gt is None:
-        gt = _read_ground_truth_file(
-            hub_path, gt_file, location_column if locations is not None else None
-        )
-    gt, target_column_found, coverage = _prepare_ground_truth(
-        gt,
-        gt_file=gt_file,
-        target=target,
-        observed_column=observed_column,
-        location_column=location_column,
-        date_column=date_column,
-        cutoff_date=cutoff_date,
-        locations=locations,
-    )
-
-    if gt.is_empty():
-        raise ValueError(
-            f"Ground truth data does not contain target {target!r} through {cutoff_date}."
-        )
-
-    return gt, target_column_found, coverage
+    gt = _ground_truth_at_cutoff(source, gt_file=gt_file, target=target, cutoff_date=date)
+    return gt, source.target_column_found, source.coverage
 
 
 def gt_from_hub(
@@ -497,62 +480,55 @@ def gt_from_hub(
             "`reference_dates` and `data_cutoff_dates` must have the same length."
         )
 
+    if not vintaging:
+        data_cutoff_dates = [max(data_cutoff_dates)]
+        reference_dates = reference_dates[-1:]
+
     gt_dict = {}
     coverage_results = {}
     target_column_presence = []
-    if vintaging:
-        # Each as-of vintage uses the same source snapshot.
-        asof_source = (
-            _read_ground_truth_file(
-                hub_path, gt_file, location_column if locations is not None else None
+    asof_source = None
+    for reference_date, cutoff_date in zip(reference_dates, data_cutoff_dates):
+        if vintaging and vintaging_method == "checkout":
+            gt, target_column_found, coverage = _checkout_gt_fetch(
+                hub_path=hub_path,
+                gt_file=gt_file,
+                target=target,
+                observed_column=observed_column,
+                location_column=location_column,
+                date_column=date_column,
+                date=cutoff_date,
+                locations=locations,
             )
-            if vintaging_method == "as_of" and reference_dates
-            else None
-        )
-        for reference_date, cutoff_date in zip(reference_dates, data_cutoff_dates):
-            if vintaging_method == "checkout":
-                gt, target_column_found, coverage = _checkout_gt_fetch(
-                    hub_path=hub_path,
-                    gt_file=gt_file,
+        elif not vintaging or vintaging_method == "as_of":
+            if asof_source is None:
+                gt_source = _read_ground_truth_file(
+                    hub_path, gt_file, location_column if locations is not None else None
+                )
+                asof_source = _prepare_ground_truth_source(
+                    gt_source,
                     target=target,
                     observed_column=observed_column,
                     location_column=location_column,
                     date_column=date_column,
-                    date=cutoff_date,
                     locations=locations,
                 )
-            elif vintaging_method == "as_of":
-                gt, target_column_found, coverage = _asof_gt_fetch(
-                    hub_path=hub_path,
-                    gt_file=gt_file,
-                    target=target,
-                    observed_column=observed_column,
-                    location_column=location_column,
-                    date_column=date_column,
-                    date_s=cutoff_date,
-                    locations=locations,
-                    source_data=asof_source,
-                )
-            else:
+            gt = _ground_truth_at_cutoff(
+                asof_source, gt_file=gt_file, target=target, cutoff_date=cutoff_date
+            )
+            if gt.is_empty():
                 raise ValueError(
-                    f"Unsupported `vintaging_method`: {vintaging_method!r}."
+                    f"Ground truth data does not contain target {target!r} through {cutoff_date}."
                 )
-            gt_dict[str(reference_date)] = gt
-            coverage_results[str(reference_date)] = coverage
-            target_column_presence.append(target_column_found)
-    else:
-        gt, target_column_found, coverage = _asof_gt_fetch(
-            hub_path=hub_path,
-            gt_file=gt_file,
-            target=target,
-            observed_column=observed_column,
-            location_column=location_column,
-            date_column=date_column,
-            date_s=data_cutoff_dates,
-            locations=locations,
-        )
-        gt_dict[str(reference_dates[-1])] = gt
-        coverage_results[str(reference_dates[-1])] = coverage
+            target_column_found = asof_source.target_column_found
+            coverage = asof_source.coverage
+        else:
+            raise ValueError(f"Unsupported `vintaging_method`: {vintaging_method!r}.")
+        gt_dict[str(reference_date)] = gt
+        if coverage_by_date is not None:
+            coverage_results[str(reference_date)] = CoverageExpectations(
+                dates=coverage.dates.copy(), locations=coverage.locations.copy()
+            )
         target_column_presence.append(target_column_found)
 
     if len(set(target_column_presence)) > 1:

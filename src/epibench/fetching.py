@@ -142,7 +142,7 @@ def _split_ground_truth(
             _AGGREGATED_GROUND_TRUTH
         )
         with source_resource.open("rb") as source_file:
-            source_gt = pq.read_table(source_file)
+            source_gt = pq.ParquetFile(source_file).read()
         for reference_date in source_definition["reference_dates"]:
             if reference_date in task_sources:
                 raise ValueError(f"Source challenges overlap on {reference_date}.")

@@ -144,8 +144,23 @@ def _validate_required_challenge_grid(
         )
 
 
+def _read_hub_forecasts(hub_path: Path, model_name: str) -> pl.DataFrame:
+    """Read and normalize the hub snapshot used for included models."""
+    try:
+        hub_connection = connect_hub(hub_path=hub_path)
+        forecasts = pl.from_arrow(hub_connection.get_dataset().to_table())
+    except Exception as e:
+        raise ConnectionError(
+            f"Could not establish connection to hub {hub_path} to retrieve extra "
+            f"model ({model_name}) data. Error: {e}"
+        )
+    return normalize_dates(
+        to_polars(forecasts), ["target_end_date", "reference_date"]
+    ).with_columns(pl.col("location").cast(pl.String))
+
+
 def _extra_models(
-    hub_path: Path,
+    hub_forecasts: pl.DataFrame,
     model_name: str,
     eval_start_date: str,
     eval_end_date: str,
@@ -156,23 +171,8 @@ def _extra_models(
     required_locations: Optional[List[str]] = None,
     required_horizons: Optional[List[str]] = None,
 ) -> pl.DataFrame:
-    """
-    write
-    """
-    # use hubdata connect_hub() to quickly pull extra model data
-    try:
-        hub_connection = connect_hub(hub_path=hub_path)
-        data_return = pl.from_arrow(hub_connection.get_dataset().to_table())
-    except Exception as e:
-        raise ConnectionError(
-            f"Could not establish connection to hub {hub_path} to retrieve extra "
-            f"model ({model_name}) data. Error: {e}"
-        )
-    data_return = normalize_dates(
-        to_polars(data_return), ["target_end_date", "reference_date"]
-    )
-    data_return = data_return.with_columns(pl.col("location").cast(pl.String))
-    df = data_return.filter(
+    """Select one included model and apply the requested forecast filters."""
+    df = hub_forecasts.filter(
         (pl.col("model_id") == model_name)
         & pl.col("target_end_date").is_between(
             date_value(eval_start_date), date_value(eval_end_date)
@@ -488,7 +488,11 @@ def extract_model_data_details(
 
     locations_list = list(set(global_locations_list))
     # get extra model data
+    hub_forecasts = None
     for extra_model in include_models:
+        if hub_forecasts is None:
+            # A shared full scan preserves validation of the hub dataset.
+            hub_forecasts = _read_hub_forecasts(hub_path, extra_model)
         extra_model_locations = locations_list
         # Config-route alignment is performed after every included model has
         # been loaded, so removed and missing facets can be reported.
@@ -497,7 +501,7 @@ def extract_model_data_details(
             extra_model_locations = list(normalized_required_locations)
             extra_model_allowed_forecast_units = None
         df = _extra_models(
-            hub_path=hub_path,
+            hub_forecasts=hub_forecasts,
             model_name=extra_model,
             eval_start_date=eval_start_date,
             eval_end_date=eval_end_date,
